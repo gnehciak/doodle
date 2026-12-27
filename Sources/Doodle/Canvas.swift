@@ -2,7 +2,7 @@ import AppKit
 
 enum Action {
     case add([Item])
-    case remove([(Int, Item)])  // in the order they were taken out
+    case erase([(Int, Item)], [(item: Item, from: CGPath?, to: CGPath?)])  // in the order they were taken out, and those rubbed
     case move(Item, CGPoint, CGPoint)
 }
 
@@ -27,10 +27,17 @@ final class Canvas: NSView, NSTextFieldDelegate {
     private var liveSpot: CGRect?
     private var placing: Item?
     private var erased: [(Int, Item)] = []
+    private var rubbed: [(item: Item, from: CGPath?)] = []
     private var lastErase = CGPoint.zero
+    /// False when the pointer is left to the Mac, so that the canvas keeps its cursors to itself.
+    static var takesPointer = true
+    private static var lastPencil: CFTimeInterval = 0
+    private var finger: Finger?
     private var moving: (item: Item, from: CGPoint, grab: CGPoint)?
     private var editor: NSTextField?
-    private var laser: [(CGPoint, CFTimeInterval)] = []
+    private var boxedText = false
+    private var laser: [(points: [CGPoint], end: CFTimeInterval?)] = []  // one per stroke; end is when it was let go
+    private var laserChanged = false
     private var laserTimer: Timer?
     private var laserDown = false
     private var cursor: NSCursor?
@@ -45,7 +52,6 @@ final class Canvas: NSView, NSTextFieldDelegate {
             l.contentsScale = Gfx.scale
             layer?.addSublayer(l)
         }
-        dimLayer.fillColor = NSColor(white: 0, alpha: 0.62).cgColor
         for l in [laserLayer, laserDot] {
             l.shadowOffset = .zero
             l.shadowRadius = 7
@@ -56,6 +62,7 @@ final class Canvas: NSView, NSTextFieldDelegate {
             rect: .zero, options: [.activeAlways, .mouseMoved, .mouseEnteredAndExited, .inVisibleRect, .cursorUpdate],
             owner: self))
         NotificationCenter.default.addObserver(self, selector: #selector(stateChanged), name: .stateChanged, object: nil)
+        finger = Finger(on: self) { [weak self] phase, p in self?.touch(phase, p) ?? false }
         stateChanged()
     }
 
@@ -83,6 +90,7 @@ final class Canvas: NSView, NSTextFieldDelegate {
             laserLayer.shadowColor = s.color.cgColor
             laserDot.fillColor = s.color.cgColor
             laserDot.shadowColor = s.color.cgColor
+            dimLayer.fillColor = NSColor(white: 0, alpha: s.dimness).cgColor
             if s.tool != .laser { laserDot.isHidden = true }
         }
         cursor = nil
@@ -122,10 +130,12 @@ final class Canvas: NSView, NSTextFieldDelegate {
             return NSCursor(image: img, hotSpot: NSPoint(x: size / 2, y: size / 2))
         }
         switch s.tool {
-        case .pen, .line, .arrow, .rect, .oval: return dot(s.penWidth, s.color)
+        case .pen: return dot(s.penWidth, s.color)
+        case .line, .arrow, .rect, .oval: return dot(s.lineWidth, s.color)
         case .marker: return dot(s.markerWidth, s.color.withAlphaComponent(0.5))
         case .eraser:
-            let img = NSImage(size: NSSize(width: 26, height: 26), flipped: false) { r in
+            let d = max(s.eraserWidth, 8) + 4
+            let img = NSImage(size: NSSize(width: d, height: d), flipped: false) { r in
                 let c = NSBezierPath(ovalIn: r.insetBy(dx: 2, dy: 2))
                 NSColor(white: 1, alpha: 0.6).setFill()
                 c.fill()
@@ -134,7 +144,7 @@ final class Canvas: NSView, NSTextFieldDelegate {
                 c.stroke()
                 return true
             }
-            return NSCursor(image: img, hotSpot: NSPoint(x: 13, y: 13))
+            return NSCursor(image: img, hotSpot: NSPoint(x: d / 2, y: d / 2))
         case .text: return .iBeam
         case .sticker:
             let d = s.stickerSize
@@ -164,11 +174,11 @@ final class Canvas: NSView, NSTextFieldDelegate {
     }
 
     override func resetCursorRects() {
-        addCursorRect(bounds, cursor: currentCursor)
+        if Canvas.takesPointer { addCursorRect(bounds, cursor: currentCursor) }
     }
 
     override func cursorUpdate(with event: NSEvent) {
-        if capturing { currentCursor.set() }
+        if capturing, Canvas.takesPointer { currentCursor.set() }
     }
 
     // MARK: Mouse
@@ -178,7 +188,12 @@ final class Canvas: NSView, NSTextFieldDelegate {
     }
 
     override func mouseDown(with e: NSEvent) {
+        guard Canvas.takesPointer || pressure(e) != nil else { return }
         Canvas.active = self
+        if pressure(e) != nil {
+            pencilDown()
+            Front.take()
+        }
         if window?.isKeyWindow == false { window?.makeKey() }
         press(convert(e.locationInWindow, from: nil), pressure: pressure(e))
     }
@@ -192,29 +207,109 @@ final class Canvas: NSView, NSTextFieldDelegate {
     }
 
     override func mouseMoved(with e: NSEvent) {
-        guard capturing else { return }
+        if capturing, Canvas.takesPointer { hover(convert(e.locationInWindow, from: nil)) }
+    }
+
+    private func hover(_ p: CGPoint) {
         currentCursor.set()
-        if State.shared.tool == .laser { moveDot(convert(e.locationInWindow, from: nil)) }
+        if State.shared.tool == .laser { moveDot(p) }
+    }
+
+    /// The pointer moving over the canvas, from PencilTap.
+    func hover(screen: NSPoint) {
+        guard let window else { return }
+        hover(convert(window.convertPoint(fromScreen: screen), from: nil))
+    }
+
+    /// A palm often lands before the Pencil does. What it drew goes.
+    private func pencilDown() {
+        Canvas.lastPencil = CACurrentMediaTime()
+        finger?.drop()
+    }
+
+    /// A finger, while fingers draw. One that comes with the Pencil is a resting hand.
+    func touch(_ phase: Finger.Phase, _ p: CGPoint) -> Bool {
+        switch phase {
+        case .down:
+            guard capturing, State.shared.touchDraws, stroke == nil, CACurrentMediaTime() - Canvas.lastPencil > 0.6,
+                  editor?.frame.contains(p) != true else { return false }
+            Canvas.active = self
+            if window?.isKeyWindow == false { window?.makeKey() }
+            press(p, pressure: nil)
+        case .move:
+            drag(p, pressure: nil, shift: NSEvent.modifierFlags.contains(.shift))
+        case .up:
+            release(p, shift: NSEvent.modifierFlags.contains(.shift))
+            noAnim { laserDot.isHidden = true }
+        case .cancel:
+            for item in [stroke?.item, shape, placing] { item?.layer.removeFromSuperlayer() }
+            stroke = nil
+            shape = nil
+            placing = nil
+            liveSpot = nil
+            release(p, shift: false)
+            updateDim()
+            noAnim { laserDot.isHidden = true }
+        }
+        return true
     }
 
     override func mouseExited(with e: NSEvent) {
         if !laserDown { noAnim { laserDot.isHidden = true } }
     }
 
+    /// The Pencil, or the pointer if there is no pressure, from PencilTap at a point on the screen.
+    func pencil(_ type: CGEventType, at screen: NSPoint, pressure: CGFloat?, shift: Bool) {
+        guard let window else { return }
+        let p = convert(window.convertPoint(fromScreen: screen), from: nil)
+        switch type {
+        case .leftMouseDown:
+            if pressure != nil { pencilDown() }
+            Canvas.active = self
+            if !window.isKeyWindow { window.makeKey() }
+            currentCursor.set()
+            press(p, pressure: pressure)
+        case .leftMouseDragged:
+            if pressure != nil { Canvas.lastPencil = CACurrentMediaTime() }
+            currentCursor.set()
+            drag(p, pressure: pressure, shift: shift)
+        default:
+            release(p, shift: shift)
+            if pressure != nil {
+                Canvas.lastPencil = CACurrentMediaTime()
+                noAnim { laserDot.isHidden = true }
+            }
+        }
+    }
+
     func press(_ p: CGPoint, pressure: CGFloat?) {
         let s = State.shared
         switch s.tool {
         case .pen, .marker:
-            let b = StrokeBuilder(color: s.color, width: s.tool == .pen ? s.penWidth : s.markerWidth,
-                                  variable: s.tool == .pen && pressure != nil)
+            let kind: StrokeBuilder.Kind
+            if s.tool == .marker {
+                switch s.markerKind {
+                case .round: kind = .constant
+                case .chisel: kind = .chisel
+                case .straight: kind = .straight
+                }
+            } else {
+                switch s.penKind {
+                case .constant: kind = .constant
+                case .pressure: kind = pressure == nil ? .constant : .pressure
+                case .brush: kind = .brush
+                }
+            }
+            let b = StrokeBuilder(color: s.color, width: s.tool == .pen ? s.penWidth : s.markerWidth, kind: kind)
             if s.tool == .marker { b.item.layer.opacity = 0.42 }
             itemsLayer.addSublayer(b.item.layer)
             b.add(p, pressure: pressure)
             stroke = b
         case .eraser:
             erased = []
+            rubbed = []
             lastErase = p
-            erase(at: p)
+            if s.eraserKind == .rub { rub(to: p) } else { erase(at: p) }
         case .line, .arrow, .rect, .oval, .spotlight:
             start = p
             shapeTool = s.tool
@@ -228,13 +323,15 @@ final class Canvas: NSView, NSTextFieldDelegate {
         case .number:
             let n = (items.compactMap(\.number).max() ?? 0) + 1
             let d = s.badgeSize
-            guard let img = Gfx.badgeImage(n, diameter: d, color: s.color) else { return }
+            guard let img = Gfx.badgeImage(Gfx.label(n, letters: s.letters), diameter: d, color: s.color) else { return }
             let item = Item.picture(img, rect: CGRect(x: 0, y: 0, width: d, height: d))
             item.number = n
             startPlacing(item, at: p)
         case .laser:
+            endLaser()
             laserDown = true
-            laser.append((p, CACurrentMediaTime()))
+            if s.laserKind == .trail { laser.append(([p], nil)) }
+            laserChanged = true
             moveDot(p)
             startLaser()
         case .move:
@@ -257,6 +354,8 @@ final class Canvas: NSView, NSTextFieldDelegate {
             if m.item.spot != nil { updateDim() }
         }
         switch State.shared.tool {
+        case .eraser where State.shared.eraserKind == .rub:
+            if dist(lastErase, p) > 1 { rub(to: p) }
         case .eraser:
             let n = max(1, Int(dist(lastErase, p) / 5))
             for i in 1...n {
@@ -268,16 +367,21 @@ final class Canvas: NSView, NSTextFieldDelegate {
             guard shapeTool == State.shared.tool else { return }
             if shape == nil {
                 guard dist(start, p) > 2 else { return }
-                let item = Item.shape(color: State.shared.color, width: State.shared.penWidth)
+                let item = Item.shape(color: State.shared.color, width: State.shared.lineWidth, dash: State.shared.dash,
+                                      fill: [.rect, .oval].contains(shapeTool) ? State.shared.fill : .none)
                 itemsLayer.addSublayer(item.layer)
                 shape = item
             }
-            shape?.setPath(Gfx.shape(shapeTool, start, p, snap: shift, width: State.shared.penWidth))
+            let (body, heads) = Gfx.shape(shapeTool, start, p, snap: shift, width: State.shared.lineWidth, twoHeads: State.shared.twoHeads)
+            shape?.setPath(body, heads: heads)
         case .spotlight:
             liveSpot = Gfx.dragRect(start, p, square: shift)
             updateDim()
         case .laser:
-            laser.append((p, CACurrentMediaTime()))
+            if let i = laser.indices.last, laser[i].end == nil, dist(laser[i].points.last!, p) > 1.5 {
+                laser[i].points.append(p)
+                laserChanged = true
+            }
             moveDot(p)
         default:
             break
@@ -285,6 +389,7 @@ final class Canvas: NSView, NSTextFieldDelegate {
     }
 
     func release(_ p: CGPoint, shift: Bool) {
+        NotificationCenter.default.post(name: .strokeEnded, object: nil)
         if let b = stroke {
             b.finish()
             stroke = nil
@@ -301,7 +406,7 @@ final class Canvas: NSView, NSTextFieldDelegate {
         if let r = liveSpot {
             liveSpot = nil
             if r.width > 8, r.height > 8 {
-                let item = Item.spotlight(r)
+                let item = Item.spotlight(r, oval: State.shared.spotOval)
                 itemsLayer.addSublayer(item.layer)
                 commit(item, fades: false)
             }
@@ -312,11 +417,16 @@ final class Canvas: NSView, NSTextFieldDelegate {
             if m.item.offset != m.from { push(.move(m.item, m.from, m.item.offset)) }
             currentCursor.set()
         }
-        if !erased.isEmpty {
-            push(.remove(erased))
+        if !erased.isEmpty || !rubbed.isEmpty {
+            let list = rubbed.map { ($0.item, $0.from, $0.item.kept) }
+            for (item, _) in rubbed where item.rubbedAway {
+                if let i = take(item) { erased.append((i, item)) }
+            }
+            push(.erase(erased, list))
             erased = []
+            rubbed = []
         }
-        laserDown = false
+        endLaser()
     }
 
     private func startPlacing(_ item: Item, at p: CGPoint) {
@@ -377,9 +487,28 @@ final class Canvas: NSView, NSTextFieldDelegate {
     }
 
     private func erase(at p: CGPoint) {
-        for item in items.reversed() where item.hit(p, tol: 9) {
+        for item in items.reversed() where item.hit(p, tol: State.shared.eraserWidth / 2) {
             if let i = take(item) { erased.append((i, item)) }
         }
+        updateDim()
+    }
+
+    /// Rubs out what the eraser passes over on the way to p. Spotlights have no parts, so they go whole.
+    private func rub(to p: CGPoint) {
+        let width = State.shared.eraserWidth, n = max(1, Int(dist(lastErase, p) / max(3, width / 3)))
+        let path = (0...n).map { i in
+            let t = CGFloat(i) / CGFloat(n)
+            return CGPoint(x: lastErase.x + (p.x - lastErase.x) * t, y: lastErase.y + (p.y - lastErase.y) * t)
+        }
+        for item in items.reversed() where path.contains(where: { item.near($0, width / 2) }) {
+            if item.spot != nil {
+                if let i = take(item) { erased.append((i, item)) }
+                continue
+            }
+            if !rubbed.contains(where: { $0.item === item }) { rubbed.append((item, item.kept)) }
+            item.rub(lastErase, p, width: width)
+        }
+        lastErase = p
         updateDim()
     }
 
@@ -388,9 +517,10 @@ final class Canvas: NSView, NSTextFieldDelegate {
         case .add(let list):
             if undo { for item in list.reversed() { _ = take(item) } }
             else { for item in list { insert(item, at: items.count) } }
-        case .remove(let list):
+        case .erase(let list, let rubs):
             if undo { for (i, item) in list.reversed() { insert(item, at: i) } }
-            else { for (_, item) in list { _ = take(item) } }
+            for r in rubs { r.item.kept = undo ? r.from : r.to }
+            if !undo { for (_, item) in list { _ = take(item) } }
         case .move(let item, let from, let to):
             item.offset = undo ? from : to
         }
@@ -417,19 +547,23 @@ final class Canvas: NSView, NSTextFieldDelegate {
         for item in items.reversed() {
             if let i = take(item) { list.append((i, item)) }
         }
-        push(.remove(list))
+        push(.erase(list, []))
         updateDim()
     }
 
     private func updateDim() {
-        var spots = items.compactMap { item in item.spot.map { $0.offsetBy(dx: item.offset.x, dy: item.offset.y) } }
-        if let r = liveSpot { spots.append(r) }
+        var spots = items.compactMap { item in item.spot.map { ($0.offsetBy(dx: item.offset.x, dy: item.offset.y), item.oval) } }
+        if let r = liveSpot { spots.append((r, State.shared.spotOval)) }
         guard !spots.isEmpty else {
             dimLayer.path = nil
             return
         }
         let holes = CGMutablePath()
-        for r in spots {
+        for (r, oval) in spots {
+            if oval {
+                holes.addEllipse(in: r)
+                continue
+            }
             holes.addRoundedRect(in: r, cornerWidth: min(16, r.width / 2), cornerHeight: min(16, r.height / 2))
         }
         dimLayer.path = CGPath(rect: bounds, transform: nil).subtracting(holes, using: .winding)
@@ -439,7 +573,7 @@ final class Canvas: NSView, NSTextFieldDelegate {
 
     private func beginText(at p: CGPoint) {
         let s = State.shared
-        let font = Gfx.rounded(s.fontSize, .semibold)
+        let font = Gfx.font(s.fontSize, .semibold, s.face)
         let h = ceil(NSAttributedString(string: "Ag", attributes: [.font: font]).size().height)
         let f = NSTextField(frame: CGRect(x: p.x - 2, y: p.y - h / 2, width: max(120, bounds.maxX - p.x - 8), height: h))
         f.isBordered = false
@@ -452,6 +586,7 @@ final class Canvas: NSView, NSTextFieldDelegate {
         f.cell?.lineBreakMode = .byClipping
         addSubview(f)
         editor = f
+        boxedText = s.boxed
         window?.makeFirstResponder(f)
     }
 
@@ -465,7 +600,12 @@ final class Canvas: NSView, NSTextFieldDelegate {
         if window?.firstResponder !== self { window?.makeFirstResponder(self) }
         guard !text.trimmingCharacters(in: .whitespaces).isEmpty, let font = f.font, let color = f.textColor,
               let (img, size) = Gfx.textImage(text, font: font, color: color) else { return }
-        addPicture(img, rect: CGRect(x: frame.minX + 1, y: frame.maxY - size.height, width: size.width, height: size.height))
+        let rect = CGRect(x: frame.minX + 1, y: frame.maxY - size.height, width: size.width, height: size.height)
+        if boxedText, let (img, size) = Gfx.boxedTextImage(text, font: font, color: color) {
+            let m = Gfx.textMargin(font)
+            return addPicture(img, rect: CGRect(x: rect.minX - m.width, y: rect.minY - m.height, width: size.width, height: size.height))
+        }
+        addPicture(img, rect: rect)
     }
 
     private func addPicture(_ img: CGImage, rect: CGRect) {
@@ -476,7 +616,8 @@ final class Canvas: NSView, NSTextFieldDelegate {
 
     func addText(_ text: String, at p: CGPoint) {
         let s = State.shared
-        guard let (img, size) = Gfx.textImage(text, font: Gfx.rounded(s.fontSize, .semibold), color: s.color) else { return }
+        guard let (img, size) = s.boxed ? Gfx.boxedTextImage(text, font: Gfx.font(s.fontSize, .semibold, s.face), color: s.color)
+            : Gfx.textImage(text, font: Gfx.font(s.fontSize, .semibold, s.face), color: s.color) else { return }
         addPicture(img, rect: CGRect(origin: p, size: size))
     }
 
@@ -496,10 +637,16 @@ final class Canvas: NSView, NSTextFieldDelegate {
     // MARK: Laser
 
     private func moveDot(_ p: CGPoint) {
+        let r = State.shared.laserRadius + 0.4
         noAnim {
             laserDot.isHidden = false
-            laserDot.path = CGPath(ellipseIn: CGRect(x: p.x - 5, y: p.y - 5, width: 10, height: 10), transform: nil)
+            laserDot.path = CGPath(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2), transform: nil)
         }
+    }
+
+    private func endLaser() {
+        laserDown = false
+        if let i = laser.indices.last, laser[i].end == nil { laser[i].end = CACurrentMediaTime() }
     }
 
     private func startLaser() {
@@ -509,49 +656,32 @@ final class Canvas: NSView, NSTextFieldDelegate {
         laserTimer = t
     }
 
+    /// A stroke stays whole while it is held. Once let go it dies away from its start to its end.
     private func laserTick() {
-        let now = CACurrentMediaTime(), life = 0.7
-        laser.removeAll { now - $0.1 > life }
-        if laser.isEmpty && !laserDown {
+        let now = CACurrentMediaTime(), life = State.shared.laserLife, r = State.shared.laserRadius
+        laser.removeAll { $0.end.map { now - $0 > life } ?? false }
+        if laser.isEmpty {
             laserTimer?.invalidate()
             laserTimer = nil
             laserLayer.path = nil
             return
         }
-        laserLayer.path = Gfx.blob(laser.map { Sample(p: $0.0, r: 0.6 + 4 * CGFloat(1 - (now - $0.1) / life)) })
+        guard laserChanged || laser.contains(where: { $0.end != nil }) else { return }
+        laserChanged = false
+        let path = CGMutablePath()
+        for s in laser {
+            let gone = s.end.map { CGFloat((now - $0) / life) } ?? 0
+            let last = CGFloat(max(s.points.count - 1, 1))
+            path.addPath(Gfx.blob(s.points.enumerated().compactMap { i, p in
+                let left = min(1, 1 + CGFloat(i) / last - 2 * gone)
+                return left > 0 ? Sample(p: p, r: r * left) : nil
+            }))
+        }
+        noAnim { laserLayer.path = path }
     }
 
     // MARK: Keys
 
-    private static let keys: [String: Tool] = [
-        "v": .cursor, "p": .pen, "h": .marker, "e": .eraser, "l": .line, "a": .arrow, "r": .rect, "o": .oval,
-        "t": .text, "s": .sticker, "n": .number, "f": .spotlight, "x": .laser, "m": .move,
-    ]
-
-    override func keyDown(with e: NSEvent) {
-        let s = State.shared
-        let ch = e.charactersIgnoringModifiers?.lowercased() ?? ""
-        if e.keyCode == 53 {
-            s.tool = .cursor
-        } else if e.modifierFlags.contains(.command) {
-            if ch == "z" { e.modifierFlags.contains(.shift) ? redo() : undo() }
-        } else if e.keyCode == 51 || e.keyCode == 117 {
-            clear()
-        } else if let t = Canvas.keys[ch] {
-            s.tool = t
-        } else if let n = Int(ch), n >= 1, n <= State.colors.count {
-            s.colorIndex = n - 1
-        } else if ch == "[" {
-            s.sizeIndex = max(0, s.sizeIndex - 1)
-        } else if ch == "]" {
-            s.sizeIndex = min(2, s.sizeIndex + 1)
-        }
-    }
-
-    override func performKeyEquivalent(with e: NSEvent) -> Bool {
-        guard window?.isKeyWindow == true, editor == nil, e.modifierFlags.contains(.command),
-              e.charactersIgnoringModifiers?.lowercased() == "z" else { return false }
-        keyDown(with: e)
-        return true
-    }
+    /// Doodle has the keyboard while drawing but no shortcuts. Taking the keys quietly avoids the alert sound.
+    override func keyDown(with e: NSEvent) {}
 }

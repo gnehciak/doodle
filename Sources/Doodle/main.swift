@@ -1,5 +1,4 @@
 import AppKit
-import Carbon.HIToolbox
 
 final class OverlayPanel: NSPanel {
     let canvas: Canvas
@@ -40,7 +39,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let keyDrop = KeyDrop(contentRect: NSRect(x: -100, y: -100, width: 1, height: 1),
                                   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     private var drawing = false
-    private var hotKey: EventHotKeyRef?
+    private let pencil = PencilTap()
+    private var pencilReady = false
+    private var waiting: Timer?
     private let updater = Updater()
     private var installed = false
 
@@ -63,7 +64,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         c.addObserver(self, selector: #selector(stateChanged), name: .stateChanged, object: nil)
         c.addObserver(self, selector: #selector(screensChanged),
                       name: NSApplication.didChangeScreenParametersNotification, object: nil)
-        registerHotKey()
+        pencil.target = { [weak self] p in
+            guard let self, !(self.toolbar.isVisible && self.toolbar.frame.contains(p)) else { return nil }
+            return self.overlays.values.first { $0.frame.contains(p) }?.canvas
+        }
+        pencil.pointerUsed = { [weak self] in self?.pointerUsed() ?? false }
+        PencilTap.watchDoubleTap()
 
         if CommandLine.arguments.contains("--cursor") { State.shared.tool = .cursor }
         if CommandLine.arguments.contains("--hidden") {
@@ -76,6 +82,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updater.start()
         let t = Timer(timeInterval: 30, repeats: true) { [weak self] _ in self?.updateIfIdle() }
         RunLoop.main.add(t, forMode: .common)
+    }
+
+    func applicationDidBecomeActive(_ note: Notification) {
+        if drawing { Canvas.active?.window?.makeKey() }
     }
 
     func applicationWillTerminate(_ note: Notification) {
@@ -119,7 +129,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 panel.setFrame(screen.frame, display: true)
             } else {
                 let panel = OverlayPanel(screen: screen)
-                panel.ignoresMouseEvents = !drawing
+                panel.ignoresMouseEvents = passesMouse
                 panel.canvas.capturing = drawing
                 panel.orderFrontRegardless()
                 overlays[id] = panel
@@ -135,12 +145,17 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func stateChanged() {
         let want = State.shared.tool != .cursor && toolbar.isVisible
+        if sorts != sorting {
+            sorting = sorts
+            if sorts { startPencil() } else { waiting?.invalidate() }
+        }
+        pencil.enabled = want && sorts
+        shareMouse()
         guard want != drawing else { return }
         drawing = want
-        for panel in overlays.values {
-            panel.ignoresMouseEvents = !drawing
-            panel.canvas.capturing = drawing
-        }
+        PencilTap.drawing = want
+        shareMouse()
+        for panel in overlays.values { panel.canvas.capturing = drawing }
         if drawing {
             let mouse = NSEvent.mouseLocation
             let panel = overlays.values.first { $0.frame.contains(mouse) } ?? overlays.values.first
@@ -151,7 +166,64 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             keyDrop.makeKeyAndOrderFront(nil)
             keyDrop.orderOut(nil)
+            Front.giveBack()
         }
+    }
+
+    /// Fingers and the pointer can't both draw unless everything does, so PencilTap has to sort them.
+    private var sorts: Bool { !(State.shared.touchDraws && State.shared.pointerDraws) }
+    private var sorting = false
+
+    /// Touches only reach a window that takes the mouse. When fingers draw and the pointer doesn't, the overlays
+    /// take it but step aside while the pointer is in use. When fingers don't draw, PencilTap hands over the strokes.
+    private var passesMouse: Bool {
+        guard drawing else { return true }
+        guard sorts, pencilReady else { return false }
+        return !State.shared.touchDraws || pointerBusy
+    }
+    private var pointerBusy = false
+    private var lastPointer: CFTimeInterval = 0
+
+    private func shareMouse() {
+        Canvas.takesPointer = State.shared.pointerDraws || !pencilReady
+        for panel in overlays.values where panel.ignoresMouseEvents != passesMouse { panel.ignoresMouseEvents = passesMouse }
+    }
+
+    private func pointerUsed() -> Bool {
+        guard drawing, State.shared.touchDraws else { return false }
+        lastPointer = CACurrentMediaTime()
+        guard !pointerBusy else { return false }
+        pointerBusy = true
+        shareMouse()
+        waitForPointer()
+        return true
+    }
+
+    private func waitForPointer() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [self] in
+            if CACurrentMediaTime() - lastPointer < 0.5 || NSEvent.pressedMouseButtons != 0 { return waitForPointer() }
+            pointerBusy = false
+            shareMouse()
+        }
+    }
+
+    @objc private func toggleTouch() { State.shared.touchDraws.toggle() }
+    @objc private func togglePointer() { State.shared.pointerDraws.toggle() }
+
+    /// Asks for Accessibility if needed. Until it is granted everything draws, as before.
+    private func startPencil() {
+        waiting?.invalidate()
+        pencilReady = pencil.start()
+        if pencilReady { return }
+        AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+        let t = Timer(timeInterval: 1, repeats: true) { [weak self] t in
+            guard let self, self.pencil.start() else { return }
+            t.invalidate()
+            self.pencilReady = true
+            self.shareMouse()
+        }
+        RunLoop.main.add(t, forMode: .common)
+        waiting = t
     }
 
     func toggleDrawing() {
@@ -203,18 +275,21 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        let draw = NSMenuItem(title: "Draw", action: #selector(toggleDrawingItem), keyEquivalent: "d")
-        draw.keyEquivalentModifierMask = [.control, .option]
+        let draw = NSMenuItem(title: "Draw", action: #selector(toggleDrawingItem), keyEquivalent: "")
         draw.state = drawing ? .on : .off
         let bar = NSMenuItem(title: "Toolbar", action: #selector(toggleToolbar), keyEquivalent: "")
         bar.state = toolbar.isVisible ? .on : .off
-        let quit = NSMenuItem(title: "Quit Doodle", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let touch = NSMenuItem(title: "Draw with Touch", action: #selector(toggleTouch), keyEquivalent: "")
+        touch.state = State.shared.touchDraws ? .on : .off
+        let pointer = NSMenuItem(title: "Draw with Pointer", action: #selector(togglePointer), keyEquivalent: "")
+        pointer.state = State.shared.pointerDraws ? .on : .off
+        let quit = NSMenuItem(title: "Quit Doodle", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         quit.target = NSApp
         let version = NSMenuItem(title: "Doodle \(appVersion)" + (updater.status.isEmpty ? "" : " (\(updater.status))"),
                                  action: nil, keyEquivalent: "")
         version.isEnabled = false
         for item in [
-            draw, bar, .separator(),
+            draw, bar, .separator(), touch, pointer, .separator(),
             NSMenuItem(title: "Clear", action: #selector(clearAll), keyEquivalent: ""),
             NSMenuItem(title: "Save Picture", action: #selector(screenshot), keyEquivalent: ""),
             .separator(), version,
@@ -227,18 +302,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     // MARK: System hooks
-
-    /// ⌃⌥D from anywhere.
-    private func registerHotKey() {
-        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
-            App.shared.toggleDrawing()
-            return noErr
-        }, 1, &spec, nil, nil)
-        RegisterEventHotKey(UInt32(kVK_ANSI_D), UInt32(controlKey | optionKey),
-                            EventHotKeyID(signature: OSType(0x444F_4F44), id: 1),
-                            GetApplicationEventTarget(), 0, &hotKey)
-    }
 
     /// Lets Doodle set the pointer while another app is in front.
     private func allowBackgroundCursor() {
